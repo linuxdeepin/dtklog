@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
@@ -7,303 +7,298 @@
 #include <spdlog/spdlog.h>
 #include <spdlog/details/file_helper.h>
 #include <spdlog/details/null_mutex.h>
-#include <spdlog/fmt/fmt.h>
 #include <spdlog/sinks/base_sink.h>
 #include <spdlog/details/os.h>
 
+#include "rollingfile_p.h"
 #include <QDir>
-#include <chrono>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
-#include <ctime>
+#include <limits>
 #include <mutex>
 #include <string>
-
-#include <dlog_global.h>
+#include <vector>
 
 #ifndef SPDLOG_VERSION_CHECK
 #define SPDLOG_VERSION_CHECK(major, minor, patch) (major * 10000 + minor * 100 + patch)
 #endif
+
 DLOG_CORE_BEGIN_NAMESPACE
 
 using namespace spdlog;
 
-/*
- * Generator of Hourly log file names in format basename.ext.YYYY-MM-DD-HH-MM-SS
- */
-struct rolling_filename_calculator
+enum RollingInterval {
+    RI_Minutely = 0, RI_Hourly, RI_HalfDaily, RI_Daily, RI_Weekly, RI_Monthly
+};
+
+inline QString rollingDatePattern(RollingInterval interval)
 {
-    // Create filename for the form basename.ext.YYYY-MM-DD-HH-MM-SS
-    static filename_t calc_filename(const filename_t &filename, const tm &now_tm)
+    switch (interval) {
+    case RI_Minutely: return QStringLiteral(".yyyy-MM-dd-hh-mm");
+    case RI_Hourly: return QStringLiteral(".yyyy-MM-dd-hh");
+    case RI_HalfDaily: return QStringLiteral(".yyyy-MM-dd-ap");
+    case RI_Daily: return QStringLiteral(".yyyy-MM-dd");
+    case RI_Weekly: return QStringLiteral(".yyyy-ww");
+    case RI_Monthly: return QStringLiteral(".yyyy-MM");
+    }
+    return QStringLiteral(".yyyy-MM-dd");
+}
+
+// DTK has already formatted the message. Preserve explicit newlines, adding
+// just one record terminator when the caller's format has none.
+class LogRecordFormatter final : public formatter {
+public:
+    void format(const details::log_msg &msg, memory_buf_t &dest) override
     {
-#if SPDLOG_VERSION < SPDLOG_VERSION_CHECK(1, 10, 0)
-#if SPDLOG_VERSION < SPDLOG_VERSION_CHECK(1, 4, 0)
-        std::conditional<std::is_same<filename_t::value_type, char>::value, fmt::basic_memory_buffer<char, 250>, fmt::basic_string_view<wchar_t>>::type w;
-#else
-        std::conditional<std::is_same<filename_t::value_type, char>::value, spdlog::memory_buf_t, spdlog::wmemory_buf_t>::type w;
-#endif
-        fmt::format_to(w, SPDLOG_FILENAME_T("{}.{:04d}-{:02d}-{:02d}-{:02d}-{:02d}-{:02d}"), filename,
-                       now_tm.tm_year + 1900, now_tm.tm_mon + 1, now_tm.tm_mday,
-                       now_tm.tm_hour, now_tm.tm_min, now_tm.tm_sec);
-        return fmt::to_string(w);
-#else
-        return fmt_lib::format(SPDLOG_FILENAME_T("{}.{:04d}-{:02d}-{:02d}-{:02d}-{:02d}-{:02d}"), filename,
-                               now_tm.tm_year + 1900, now_tm.tm_mon + 1, now_tm.tm_mday,
-                               now_tm.tm_hour, now_tm.tm_min, now_tm.tm_sec);
-#endif
+        if (msg.payload.size() > 0)
+            dest.append(msg.payload.data(), msg.payload.data() + msg.payload.size());
+        if (msg.payload.size() == 0 || msg.payload.data()[msg.payload.size() - 1] != '\n')
+            dest.push_back('\n');
+    }
+    std::unique_ptr<formatter> clone() const override
+    {
+        return std::unique_ptr<formatter>(new LogRecordFormatter);
     }
 };
 
-enum RollingInterval
-{
-    RI_Minutely = 0,
-    RI_Hourly,
-    RI_HalfDaily,
-    RI_Daily,
-    RI_Weekly,
-    RI_Monthly
-};
-
-/*
- * Rolling file sink based on time and file size.
- * If max_files > 0, retain only the last max_files and delete previous.
- */
-template <typename Mutex, typename FileNameCalc = rolling_filename_calculator>
-class rolling_file_sink final : public sinks::base_sink<Mutex>
-{
+// The sink owns all file I/O through spdlog::details::file_helper. Its mutex
+// protects this sink, as in the original backend. Independent processes do not
+// coordinate rotation of a shared path.
+template <typename Mutex>
+class rolling_file_sink final : public sinks::base_sink<Mutex> {
 public:
-    // create rolling file sink which rollings on given interval
-    rolling_file_sink(filename_t base_filename, std::size_t max_size, std::size_t max_files,
-                      bool rolling_on_open = false, RollingInterval interval = RI_Daily)
-        : base_filename_(std::move(base_filename)), rolling_on_open_(rolling_on_open), interval_(interval), filenames_q_()
+    rolling_file_sink(filename_t filename, std::size_t maxSize, std::size_t maxFiles,
+                      bool rollingOnOpen = false, RollingInterval interval = RI_Daily)
+        : m_path(QString::fromStdString(filename)),
+          m_maxSize(maxSize), m_maxFiles(maxFiles), m_interval(interval)
     {
-        set_max_size(max_size);
-        set_max_files(max_files);
-
-        auto filename = base_filename_;
-        file_helper_.open(filename, false);
-        current_size_ = file_helper_.size(); // expensive. called only once
-        rotation_tp_ = next_rotation_tp_();
-        if (rolling_on_open && current_size_ > 0)
-        {
-            rolling_();
-            current_size_ = 0;
-        }
+        if (maxSize == 0 || maxFiles > 200000)
+            throw spdlog_ex("invalid rolling log limits");
+        // Open once and retain the descriptor and size, as in the original sink.
+        if (!QDir().mkpath(QFileInfo(m_path).absolutePath()))
+            throw spdlog_ex("cannot create log directory " + m_path.toStdString());
+        openCurrentFile();
+        if (rollingOnOpen && m_size > 0)
+            rotate();
+        this->set_formatter(std::unique_ptr<formatter>(new LogRecordFormatter));
     }
 
     filename_t filename()
     {
-        std::lock_guard<Mutex> lock(sinks::base_sink<Mutex>::mutex_);
-        return file_helper_.filename();
+        std::lock_guard<Mutex> guard(this->mutex_);
+        return m_path.toStdString();
     }
-    size_t filesize()
+    std::size_t filesize()
     {
-        std::lock_guard<Mutex> lock(sinks::base_sink<Mutex>::mutex_);
-        return file_helper_.size();
+        std::lock_guard<Mutex> guard(this->mutex_);
+        return m_open ? m_file.size() : std::size_t(QFileInfo(m_path).size());
     }
-    void set_max_files(std::size_t max_files)
+    void set_max_files(std::size_t limit)
     {
-        std::lock_guard<Mutex> lock(sinks::base_sink<Mutex>::mutex_);
-        if (max_files > 200000)
-        {
-            throw spdlog_ex("rolling sink constructor: max_files arg cannot exceed 200000");
-        }
-        max_files_ = max_files;
-        if (max_files > 0)
-            init_filenames_q_();
+        if (limit > 200000)
+            throw spdlog_ex("log file count cannot exceed 200000");
+        std::lock_guard<Mutex> guard(this->mutex_);
+        m_maxFiles = limit;
     }
-    void set_max_size(std::size_t max_size)
+    void set_max_size(std::size_t limit)
     {
-        std::lock_guard<Mutex> lock(sinks::base_sink<Mutex>::mutex_);
-        if (max_size == 0)
-        {
-            throw spdlog_ex("rolling sink constructor: max_size arg cannot be zero");
-        }
-        max_size_ = max_size;
+        if (!limit)
+            throw spdlog_ex("log size limit cannot be zero");
+        std::lock_guard<Mutex> guard(this->mutex_);
+        m_maxSize = limit;
     }
     void set_interval(RollingInterval interval)
     {
-        std::lock_guard<Mutex> lock(sinks::base_sink<Mutex>::mutex_);
-        interval_ = interval;
-        rotation_tp_ = next_rotation_tp_();
+        std::lock_guard<Mutex> guard(this->mutex_);
+        m_interval = interval;
+        updateDeadline();
     }
 
 protected:
     void sink_it_(const details::log_msg &msg) override
     {
-#if SPDLOG_VERSION < SPDLOG_VERSION_CHECK(1, 4, 0)
-        fmt::memory_buffer formatted;
-#else
         memory_buf_t formatted;
-#endif
-        sinks::base_sink<Mutex>::formatter_->format(msg, formatted);
-        auto new_size = current_size_ + formatted.size();
-
-        auto time = msg.time;
-        bool should_rolling = time >= rotation_tp_ || new_size > max_size_;
-        if (should_rolling)
-        {
-            file_helper_.flush();
-            if (file_helper_.size() > 0)
-            {
-                rolling_();
-                new_size = formatted.size();
+        this->formatter_->format(msg, formatted);
+        try {
+            if (!m_open)
+                openCurrentFile();
+            const qint64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                msg.time.time_since_epoch()).count();
+            const bool expired = m_nextRotationMs > 0 && now >= m_nextRotationMs;
+            const bool oversized = formatted.size() > m_maxSize
+                || m_size > m_maxSize - formatted.size();
+            if (m_size == 0 && expired) {
+                m_periodStart = QDateTime::fromMSecsSinceEpoch(now);
+                updateDeadline();
             }
-        }
-
-        file_helper_.write(formatted);
-        current_size_ = new_size;
-
-        // Do the cleaning only at the end because it might throw on failure.
-        if (should_rolling && max_files_ > 0)
-        {
-            delete_old_();
+            const bool rotated = m_size > 0 && (expired || oversized);
+            if (rotated)
+                rotate();
+            m_file.write(formatted);
+            // Preserve synchronous output: flush stdio after each record.
+            m_file.flush();
+            m_size += formatted.size();
+            if (rotated && m_maxFiles > 0)
+                removeOldFiles();
+        } catch (...) {
+            // A failed stdio stream must not poison every subsequent record.
+            m_file.close();
+            m_open = false;
+            throw;
         }
     }
-
     void flush_() override
     {
-        file_helper_.flush();
+        if (m_open)
+            m_file.flush();
     }
 
 private:
-    void init_filenames_q_()
+    QDateTime nextRotation(const QDateTime &start) const
     {
-        filenames_q_.clear();
-        QDir dir(QString::fromStdString(base_filename_));
-        dir.cdUp();
-
-        auto namefilter = QFileInfo(base_filename_.c_str()).fileName().append("*");
-
-        auto fileInfos = dir.entryInfoList({namefilter}, QDir::NoDotAndDotDot | QDir::Files, QDir::Name);
-        for (const auto &fi : fileInfos)
-        {
-            if (fi.filePath().compare(base_filename_.c_str()))
-                filenames_q_.push_back(std::move(fi.filePath().toStdString()));
+        return detail::nextRollover(static_cast<RollingFileAppender::DatePattern>(m_interval), start);
+    }
+    void updateDeadline()
+    {
+        const QDateTime next = nextRotation(m_periodStart);
+        m_nextRotationMs = next.isValid() ? next.toMSecsSinceEpoch() : 0;
+    }
+    void resetPeriod(const QFileInfo &info)
+    {
+        m_periodStart = info.size() > 0 && info.lastModified().isValid()
+            ? info.lastModified() : QDateTime::currentDateTime();
+        updateDeadline();
+    }
+    void openCurrentFile()
+    {
+        m_file.open(m_path.toStdString(), false);
+        m_open = true;
+        const QFileInfo info(m_path);
+        m_size = m_file.size();
+        resetPeriod(info);
+    }
+    QString archiveSuffix() const
+    {
+        return QDateTime::currentDateTime().toString(QStringLiteral(".yyyy-MM-dd-hh-mm-ss"));
+    }
+    void rotate()
+    {
+        m_file.close();
+        m_open = false;
+        const QString prefix = m_path + archiveSuffix();
+        if (prefix != m_archivePrefix) {
+            m_archivePrefix = prefix;
+            m_sequence = 0;
+        }
+        for (;;) {
+            const QString candidate = prefix + (m_sequence ? QLatin1Char('.') + QString::number(m_sequence) : QString());
+            if (m_sequence == (std::numeric_limits<quint64>::max)())
+                throw spdlog_ex("log archive sequence exhausted");
+            ++m_sequence;
+            const QFileInfo destination(candidate);
+            if (destination.exists() || destination.isSymLink())
+                continue;
+            QFile source(m_path);
+            // QFile::rename refuses an existing destination. Never truncate
+            // the active file or overwrite a previous archive on failure.
+            if (source.rename(candidate))
+                break;
+            const QFileInfo after(candidate);
+            if (after.exists() || after.isSymLink())
+                continue;
+            throw spdlog_ex("cannot archive log " + m_path.toStdString()
+                            + ": " + source.errorString().toStdString());
+        }
+        openCurrentFile();
+    }
+    static bool isArchiveDate(const QString &suffix)
+    {
+        const QStringList patterns {
+            QStringLiteral(".yyyy-MM-dd-hh-mm-ss"), QStringLiteral(".yyyy-MM-dd-hh-mm"),
+            QStringLiteral(".yyyy-MM-dd-hh"), QStringLiteral(".yyyy-MM-dd-ap"),
+            QStringLiteral(".yyyy-MM-dd"), QStringLiteral(".yyyy-MM")
+        };
+        for (const QString &pattern : patterns) {
+            const QDateTime parsed = QDateTime::fromString(suffix, pattern);
+            if (parsed.isValid() && parsed.toString(pattern) == suffix)
+                return true;
+        }
+        // ISO week-year + week number; Qt's date format has no week token.
+        if (suffix.size() == 8) {
+            const int year = suffix.mid(1, 4).toInt();
+            const int week = suffix.mid(6, 2).toInt();
+            return QDate(year, 12, 28).isValid()
+                && week >= 1 && week <= QDate(year, 12, 28).weekNumber();
+        }
+        return false;
+    }
+    void removeOldFiles()
+    {
+        const QFileInfo active(m_path);
+        const QDir dir(active.absolutePath());
+        // Recognize the six supported calendar patterns and historical
+        // seconds-resolution archives. Arbitrary prefix matches are unsafe.
+        const QRegularExpression archivePattern(
+            QLatin1Char('^') + QRegularExpression::escape(active.fileName())
+            + QStringLiteral("(\\.\\d{4}-\\d{2}(?:-\\d{2}(?:-\\d{2}(?:-\\d{2}(?:-\\d{2})?)?|-am|-pm)?)?)(?:\\.(\\d+))?$"));
+        struct Archive {
+            QString path;
+            qint64 modified;
+            QString stamp;
+            quint64 sequence;
+        };
+        std::vector<Archive> archives;
+        // Retention supplies its own ordering; do not sort the whole directory.
+        // Enumerate names without requesting file types for unrelated entries.
+        // QFileInfo is constructed only after the archive name matches.
+        const auto entries = dir.entryList(QDir::AllEntries | QDir::System
+            | QDir::Hidden | QDir::NoDotAndDotDot, QDir::NoSort);
+        const QString archivePrefix = active.fileName() + QLatin1Char('.');
+        for (const QString &name : entries) {
+            if (!name.startsWith(archivePrefix))
+                continue;
+            const auto match = archivePattern.match(name);
+            if (!match.hasMatch() || !isArchiveDate(match.captured(1)))
+                continue;
+            const QFileInfo entry(dir.filePath(name));
+            if (!entry.isSymLink() && entry.isFile())
+                archives.push_back({entry.absoluteFilePath(), entry.lastModified().toMSecsSinceEpoch(),
+                                    match.captured(1), match.captured(2).toULongLong()});
+        }
+        // Parse and stat once per archive, not again on every comparison.
+        std::sort(archives.begin(), archives.end(), [](const Archive &a, const Archive &b) {
+            if (a.modified != b.modified)
+                return a.modified > b.modified;
+            if (a.stamp != b.stamp)
+                return a.stamp > b.stamp;
+            return a.sequence > b.sequence;
+        });
+        // Preserve the existing API: the limit includes the active log.
+        for (int i = static_cast<int>(m_maxFiles - 1); i < static_cast<int>(archives.size()); ++i) {
+            const QFileInfo entry(archives.at(i).path);
+            if (!entry.isSymLink() && entry.isFile() && !QFile::remove(entry.absoluteFilePath()))
+                throw spdlog_ex("cannot remove log archive " + entry.absoluteFilePath().toStdString());
         }
     }
 
-    tm now_tm(log_clock::time_point tp)
-    {
-        time_t tnow = log_clock::to_time_t(tp);
-        return spdlog::details::os::localtime(tnow);
-    }
-
-    log_clock::time_point next_rotation_tp_()
-    {
-        auto now = log_clock::now();
-        tm date = now_tm(now);
-        auto rotation_time = log_clock::from_time_t(std::mktime(&date));
-
-        switch (interval_)
-        {
-        case RI_Minutely:
-            date.tm_min += 1;
-            break;
-        case RI_Hourly:
-            date.tm_hour += 1;
-            break;
-        case RI_HalfDaily:
-            date.tm_hour += 12;
-            break;
-        case RI_Daily:
-            date.tm_mday += 1;
-            break;
-        case RI_Weekly:
-            date.tm_mday += 7;
-            break;
-        case RI_Monthly:
-            date.tm_mon += 1;
-            break;
-        }
-
-        rotation_time = log_clock::from_time_t(std::mktime(&date));
-        return rotation_time;
-    }
-
-    // Delete the file N rotations ago.
-    // Throw spdlog_ex on failure to delete the old file.
-    void delete_old_()
-    {
-        using details::os::filename_to_str;
-        using details::os::remove;
-
-        // base_filename_ not in filenames_q_
-        while (filenames_q_.size() > max_files_ - 1)
-        {
-            auto old_filename = std::move(filenames_q_.front());
-            filenames_q_.pop_front();
-            bool ok = remove(old_filename) == 0;
-            if (!ok)
-            {
-                filenames_q_.push_back(std::move(old_filename));
-                throw(spdlog_ex("Failed removing file " + filename_to_str(old_filename), errno));
-            }
-        }
-    }
-
-    void rolling_()
-    {
-        using details::os::filename_to_str;
-
-        file_helper_.close();
-        // xxx.log == > xxx.log.YYYY-MM-DD-HH-MM-SS
-        auto backupName = FileNameCalc::calc_filename(base_filename_, now_tm(log_clock::now()));
-        if (details::os::rename(base_filename_, backupName))
-        {
-            file_helper_.reopen(true); // truncate the log file anyway to prevent it to grow beyond its limit!
-            current_size_ = 0;
-            throw spdlog_ex("rolling_file_sink: failed renaming " + filename_to_str(base_filename_) + " to " + filename_to_str(backupName), errno);
-        }
-
-        filenames_q_.push_back(std::move(backupName));
-        rotation_tp_ = next_rotation_tp_();
-
-        file_helper_.reopen(true);
-    }
-
-    filename_t base_filename_;
-    log_clock::time_point rotation_tp_;
-    details::file_helper file_helper_;
-    bool rolling_on_open_;
-    std::size_t max_size_;
-    std::size_t max_files_;
-    std::size_t current_size_;
-    RollingInterval interval_;
-    std::list<filename_t> filenames_q_;
+    QString m_path;
+    std::size_t m_maxSize;
+    std::size_t m_maxFiles;
+    std::size_t m_size = 0;
+    RollingInterval m_interval;
+    QDateTime m_periodStart;
+    qint64 m_nextRotationMs = 0;
+    QString m_archivePrefix;
+    quint64 m_sequence = 0;
+    bool m_open = false;
+    details::file_helper m_file;
 };
 
 using rolling_file_sink_mt = rolling_file_sink<std::mutex>;
 using rolling_file_sink_st = rolling_file_sink<details::null_mutex>;
-
-//
-// factory functions
-//
-template <typename Factory = spdlog::synchronous_factory>
-inline std::shared_ptr<logger> rolling_logger_mt(const std::string &logger_name, const filename_t &filename, std::size_t max_file_size,
-                                                 std::size_t max_files, bool rolling_on_open = false, RollingInterval interval = RI_Daily)
-{
-    return Factory::template create<rolling_file_sink_mt>(logger_name, filename, max_file_size, max_files, rolling_on_open, interval);
-}
-
-template <typename Factory = spdlog::synchronous_factory>
-inline std::shared_ptr<logger> rolling_logger_st(const std::string &logger_name, const filename_t &filename, std::size_t max_file_size,
-                                                 std::size_t max_files, bool rolling_on_open = false, RollingInterval interval = RI_Daily)
-{
-    return Factory::template create<rolling_file_sink_st>(logger_name, filename, max_file_size, max_files, rolling_on_open, interval);
-}
-
-template <typename Sink>
-Sink *get_sink(const std::string &logger_name)
-{
-    Sink *sink = nullptr;
-
-    auto fl = spdlog::get(logger_name);
-    if (!fl)
-        return sink;
-    spdlog::sink_ptr s_ptr = fl->sinks()[0];
-    sink = dynamic_cast<Sink *>(s_ptr.get());
-
-    return sink;
-}
 
 DLOG_CORE_END_NAMESPACE
