@@ -55,21 +55,11 @@ FileRegistry &fileRegistry()
 }
 std::shared_ptr<FileState> fileState(const FileAppender *appender)
 {
-    // The weak cache avoids a process-wide registry lock on every record;
-    // erasing a destroyed appender expires its cache even if its address is reused.
-    static thread_local const FileAppender *lastAppender = nullptr;
-    static thread_local std::weak_ptr<FileState> lastState;
-    if (lastAppender == appender) {
-        if (auto cached = lastState.lock())
-            return cached;
-    }
     auto &registry = fileRegistry();
     std::lock_guard<std::mutex> lock(registry.mutex);
     auto &state = registry.states[appender];
     if (!state)
         state = std::make_shared<FileState>();
-    lastAppender = appender;
-    lastState = state;
     return state;
 }
 void changeFilePath(const FileAppender *appender, const QString &path)

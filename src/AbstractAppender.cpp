@@ -5,8 +5,6 @@
 #include "AbstractAppender.h"
 
 #include <QMutexLocker>
-#include <algorithm>
-#include <vector>
 
 DLOG_CORE_BEGIN_NAMESPACE
 
@@ -41,17 +39,6 @@ void AbstractAppender::write(const QDateTime &time, Logger::LogLevel level,
     if (level < detailsLevel())
         return;
 
-    // A custom appender can itself log (e.g. on an I/O error). Avoid taking
-    // the same non-recursive ABI-frozen mutex again on this thread.
-    static thread_local std::vector<const AbstractAppender *> active;
-    if (std::find(active.begin(), active.end(), this) != active.end())
-        return;
-    struct ActiveRecord {
-        std::vector<const AbstractAppender *> &records;
-        ActiveRecord(std::vector<const AbstractAppender *> &r, const AbstractAppender *a)
-            : records(r) { records.push_back(a); }
-        ~ActiveRecord() { records.pop_back(); }
-    } record(active, this);
     QMutexLocker locker(&m_writeMutex);
     append(time, level, file, line, func, category, msg);
 }
